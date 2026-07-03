@@ -1,0 +1,440 @@
+import nacl
+import json
+import hashlib
+import nacl.signing
+import time
+import sys
+import socket
+import threading
+import select
+
+class Node:
+    def __init__(self, port, peers):
+        self.port = port
+        self.peers = peers
+
+        self.transaction_pool = []
+        self.nonces = {}
+
+        self.blockchain = []
+
+        self.connections = {}
+        self.connection_to_nodes = {}
+        self.socket_locks = {}
+
+        self.lock = threading.Lock()
+        self.create_genesis_block()
+        self.consensus_start = threading.Event()
+
+        self.in_consensus = False
+        self.received_proposals = []
+        self.seen_transactions = set()
+        self.crashed_peers = set()
+        self.current_proposal = None
+        #print("NODE STARTED", self.port, flush=True)
+
+    def start(self):
+        threading.Thread(target=self.server, daemon=True).start()
+        self.connect_to_peers()
+        threading.Thread(target=self.consensus_thread, daemon=True).start()
+
+    def compute_hash(self, block):
+        block_string = json.dumps(block, sort_keys=True, indent=2, separators=(',', ': '))
+        return hashlib.sha256(block_string.encode('utf-8')).hexdigest()
+
+    def create_genesis_block(self):
+        block = {
+            'index': 1,
+            'transactions': [],
+            'previous_hash': '0' * 64
+        }
+        block['current_hash'] = self.compute_hash(block)
+        self.blockchain.append(block)
+
+    def send_message(self, sock, message_dict):
+        data = json.dumps(message_dict).encode('utf-8')
+        length = len(data)
+        sock.sendall(length.to_bytes(2, byteorder='big') + data)
+
+    def receive_message(self, sock):
+        r_len = self._recv_exact(sock, 2)
+        if r_len is None:
+            return None
+        length = int.from_bytes(r_len, 'big')
+        r_body = self._recv_exact(sock, length)
+        if r_body is None:
+            return None
+        return json.loads(r_body.decode('utf-8'))
+
+    def _recv_exact(self, sock, n):
+        buff = b""
+        while len(buff) < n:
+            try:
+                chunk = sock.recv(n - len(buff))
+            except Exception:
+                return None
+            if not chunk:
+                return None
+            buff += chunk
+        return buff
+
+    def connect_to_peers(self):
+        debug_print(f"[DEBUG] Connecting to peers...", flush=True)
+        threads = []
+        for peer in self.peers:
+            t = threading.Thread(target=self.peer_connect, args=(peer,), daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+
+    def peer_connect(self, peer):
+        while True:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.connect(peer)
+                with self.lock:
+                    self.connection_to_nodes[peer[1]] = sock
+                    self.socket_locks[peer[1]] = threading.Lock()
+                    #print(f"[CLIENT] Connected to {peer}", flush=True)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+    def server(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(('0.0.0.0', self.port))
+        sock.listen(10)
+        debug_print(f"[SERVER] Listening on port {self.port}", flush=True)
+
+        while True:
+            conn, addr = sock.accept()
+            debug_print(f"[SERVER] Connected to {addr}", flush=True)
+            self.connections[addr[1]] = conn
+            threading.Thread(target=self.handle_peer, args=(conn, addr), daemon=True).start()
+
+    def handle_peer(self, conn, addr):
+        debug_print(f"[DEBUG]: Handle Peer started at {time.time()}", flush=True)
+        try:
+            while True:
+                msg = self.receive_message(conn)
+                #print(f"DEBUG msg: {msg}")
+                if msg is None:
+                    break
+                #print(f"[DEBUG] Received message: {msg}", flush=True)
+
+                if isinstance(msg, bool):
+                    continue
+                msg_type = msg.get("type")
+                payload = msg.get("payload")
+
+                if msg_type == "transaction":
+                    if self.process_transaction(payload):
+                        self.send_message(conn, True)
+                    else:
+                        self.send_message(conn, False)
+
+                elif msg_type == "values":
+                    with self.lock:
+                        expected_index = len(self.blockchain) + 1
+                        payload_index = payload.get("index") if isinstance(payload, dict) else None
+
+                        # Record proposal if for current round. Ignore already existing proposals.
+                        if payload_index == expected_index:
+                            self.received_proposals.append(payload)
+
+                        if self.current_proposal is None:
+                            self.create_proposal()
+
+                        # Ignore empty proposal and set sevent only if proposal for current round
+                        if payload_index == expected_index:
+                            if not (self.current_proposal["transactions"] == []
+                                    and (payload is None or payload.get("transactions") == [])):
+                                self.consensus_start.set()
+
+                        reply_proposal = self.current_proposal
+
+                    reply = {"type": "values", "payload": reply_proposal}
+                    self.send_message(conn, reply)
+        except Exception as e:
+            debug_print(f"ERROR CRASH: {e}", flush=True)
+        finally:
+            debug_print("Closing sock", flush=True)
+            conn.close()
+            with self.lock:
+                if addr[1] in self.connections:
+                    del self.connections[addr[1]]
+
+    def process_transaction(self, transaction):
+        debug_print("[DEBUG] process_transaction", flush=True)
+        broadcast = False
+        tx_hash = hashlib.sha256(json.dumps(transaction, sort_keys=True).encode()).hexdigest()
+        with self.lock:
+            if tx_hash in self.seen_transactions:
+                return True
+
+            if self.validate_transaction(transaction):
+                self.transaction_pool.append(transaction)
+                self.seen_transactions.add(tx_hash)
+                broadcast = True
+                msg = {"type": "transaction", "payload": transaction}
+                print(json.dumps(msg, sort_keys=True, indent=2), flush=True)
+            else:
+                return False
+        if broadcast:
+            self.broadcast_transaction(transaction)
+            self.consensus_start.set()
+        return True
+
+    """
+    if self.validate_transaction(transaction):
+        with self.lock:
+            self.transaction_pool.append(transaction)
+            msg = {"type": "transaction", "payload": transaction}
+            print(json.dumps(msg, sort_keys=True, indent=2), flush=True)
+            self.consensus_start.set()
+        self.broadcast_transaction(transaction)
+        return True
+    else:
+        return False
+    """
+
+    def broadcast_transaction(self, transaction):
+        debug_print(f"Broadcasting {time.time()}", flush=True)
+        msg = {"type": "transaction", "payload": transaction}
+        with self.lock:
+            peers = list(self.connection_to_nodes.items())
+            locks = {p: self.socket_locks[p] for p in self.connection_to_nodes}
+
+        def _send(port, sock, sock_lock):
+            with sock_lock:
+                try:
+                    #print(f"Broadcasting:{msg}")
+                    self.send_message(sock, msg)
+                    self.receive_message(sock)
+                except Exception:
+                    pass
+
+        for port, sock in peers:
+            sock_lock = locks.get(port)
+            if sock_lock is None:
+                continue
+            threading.Thread(target=_send, args=(port, sock, sock_lock), daemon=True).start()
+
+    def validate_transaction(self, transaction):
+        required_keys = {"sender", "message", "nonce", "signature"}
+        if not required_keys.issubset(transaction.keys()):
+            debug_print("Element missing", flush=True)
+            return False
+        sender = transaction.get("sender")
+        message = transaction.get("message")
+        nonce = transaction.get("nonce")
+        signature = transaction.get("signature")
+
+        if not isinstance(sender, str) or len(sender) != 64:
+            debug_print("Sender issue", flush=True)
+            return False
+        try:
+            bytes.fromhex(sender)
+        except ValueError:
+            debug_print("To hex issue", flush=True)
+            return False
+
+        if not isinstance(message, str) or len(message) > 70:
+            debug_print("Msg issue", flush=True)
+            return False
+        if not all(c.isalnum() or c == ' ' or c == '-' for c in message):
+            debug_print("Char issue", flush=True)
+            return False
+
+        if not isinstance(nonce, int) or isinstance(nonce, bool) or nonce < 0:
+            debug_print("nonce problem", flush=True)
+            return False
+        if not isinstance(signature, str) or len(signature) != 128:
+            debug_print("Sig issue", flush=True)
+            return False
+        try:
+            bytes.fromhex(signature)
+        except ValueError:
+            debug_print("Signature issue 2", flush=True)
+            return False
+
+        """with self.lock:
+            if nonce != self.nonces.get(sender, 0):
+                print("wrong nonce", flush=True)
+                return False
+
+        with self.lock:
+            for pending in self.transaction_pool:
+                if pending["sender"] == sender and pending["nonce"] == nonce:
+                    print("Double send", flush=True)
+                    return False
+        """
+        if nonce != self.nonces.get(sender, 0):
+            return False
+        for pending in self.transaction_pool:
+            if pending["sender"] == sender and pending["nonce"] == nonce:
+                return False
+
+        try:
+            verify_key = nacl.signing.VerifyKey(bytes.fromhex(sender))
+            content_dict = {"sender": sender, "message": message, "nonce": nonce}
+            content = json.dumps(content_dict, sort_keys=True)
+            verify_key.verify(content.encode('utf-8'), bytes.fromhex(signature))
+        except Exception:
+            debug_print("Verify key problem", flush=True)
+            return False
+
+        return True
+
+    def create_proposal(self):
+        block = {
+            'index': len(self.blockchain) + 1,
+            'transactions': list(self.transaction_pool),
+            'previous_hash': self.blockchain[-1]['current_hash']
+        }
+        block['current_hash'] = self.compute_hash(block)
+        self.current_proposal = block
+        return block
+
+    def consensus_thread(self):
+        while True:
+            self.consensus_start.wait()
+            self.consensus_start.clear()
+            with self.lock:
+                self.create_proposal()
+                self.in_consensus = True
+
+            debug_print("[DEBUG] Beginning consensus ROUND", flush=True)
+            threads = []
+            for peer in list(self.connection_to_nodes):
+                with self.lock:
+                    if peer in self.crashed_peers:
+                        continue
+                t = threading.Thread(target=self.consensus_msg, args=(peer,))
+                t.start()
+                threads.append(t)
+
+            for t in threads:
+                t.join()
+
+            with self.lock:
+                expected_index = len(self.blockchain) + 1
+
+                # Ignore old proposal
+                proposals = [
+                    p for p in self.received_proposals
+                    if p is not None and p.get("index") == expected_index
+                ]
+                if self.current_proposal is not None:
+                    proposals.append(self.current_proposal)
+
+            if not proposals:
+                with self.lock:
+                    self.in_consensus = False
+                    self.received_proposals = []
+                    self.current_proposal = None
+                continue
+
+            non_empty = [b for b in proposals if b["transactions"]]
+            candidates = non_empty if non_empty else proposals
+            decided = min(candidates, key=lambda b: b["current_hash"])
+
+            with self.lock:
+                if decided["transactions"] == [] or decided["index"] != len(self.blockchain) + 1:
+                    debug_print("[ERROR]: Empty block proposed", flush=True)
+                    self.in_consensus = False
+                    self.received_proposals = []
+                    self.current_proposal = None
+                    continue
+
+                self.blockchain.append(decided)
+                # Nonce calculation
+                for tx in decided["transactions"]:
+                    sender = tx["sender"]
+                    self.nonces[sender] = self.nonces.get(sender, 0) + 1
+                confirmed_sigs = {tx["signature"] for tx in decided["transactions"]}
+                self.transaction_pool = [
+                    tx for tx in self.transaction_pool
+                    if tx["signature"] not in confirmed_sigs
+                ]
+                self.received_proposals = []
+                self.current_proposal = None
+                self.in_consensus = False
+
+            print(json.dumps(decided, sort_keys=True, indent=2), flush=True)
+
+    def consensus_msg(self, peer):
+        with self.lock:
+            proposal = self.current_proposal
+            sock_lock = self.socket_locks.get(peer)
+            sock = self.connection_to_nodes.get(peer)
+
+        if sock is None or sock_lock is None:
+            return
+
+        message_dict = {"type": "values", "payload": proposal}
+        with sock_lock:
+            try:
+                self.send_message(sock, message_dict)
+
+                #sock.settimeout(2)
+                ready, _, _ = select.select([sock], [], [], 2)
+                if not ready:
+                    with self.lock:
+                        self.crashed_peers.add(peer)
+                    return
+                response = self.receive_message(sock)
+                debug_print(f"[DEBUG] Received response from {peer}: {response}", flush=True)
+                #sock.settimeout(None)
+                if response is not None:
+                    with self.lock:
+                        self.received_proposals.append(response.get("payload"))
+            except Exception as e:
+                #sock.settimeout(None)
+                print(f"[DEBUG] consensus_msg error from {peer} as {e}", flush=True)
+                with self.lock:
+                    self.crashed_peers.add(peer)
+                    debug_print(f"[DEBUG] Connection to {peer} timed out", flush=True)
+
+def debug_print(msg, flush=True):
+    pass
+    #print(msg, flush=True)
+# ------------------------------------------------------------------ #
+
+def load_peers(peer_file):
+    peers = []
+    try:
+        with open(peer_file) as f:
+            for line in f:
+                line = line.strip()
+                # Skip if line is empty OR starts with a comment hash
+                if not line or line.startswith('#'):
+                    continue
+
+                try:
+                    host, port = line.split(':')
+                    peers.append((host, int(port)))
+                except ValueError:
+                    # This prevents one bad line from ruining the whole list
+                    #print(f"Skipping malformed line: {line}", flush=True)
+                    pass
+    except Exception as e:
+        #print(f"Error loading peers file: {e}", flush=True)
+        pass
+    return peers
+
+
+if __name__ == "__main__":
+
+    port = int(sys.argv[1])
+    peers = load_peers(sys.argv[2])
+    node = Node(port, peers)
+    node.start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass

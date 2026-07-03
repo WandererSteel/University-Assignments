@@ -1,0 +1,588 @@
+import sys
+import threading
+import os
+import socket
+import time
+import heapq
+import queue
+import select
+
+
+#Parsing Functions for CLI and for Config file
+def parse_args():
+    if len(sys.argv) !=6:
+        print("Error: Insufficient arguments provided. Usage: ./Routing.sh <Node-ID> <Port-NO> <Node-Config-File>")
+
+        sys.exit(1)
+
+    node_id = sys.argv[1]
+    port = sys.argv[2]
+    config_file = sys.argv[3]
+    routing_delay = sys.argv[4]
+    update_interval = sys.argv[5]
+
+    if len(node_id) != 1 or not node_id.isalpha() or not node_id.isupper():
+        print("Error: Invalid Node-ID.")
+        sys.exit(1)
+
+    try:
+        port = int(port)
+    except ValueError:
+        print("Error: Invalid Port number. Must be an integer.")
+        sys.exit(1)
+
+    if not os.path.exists(config_file):
+        print(f"Error: Configuration file {config_file} not found.")
+        sys.exit(1)
+
+    try:
+        routing_delay = float(routing_delay)
+        update_interval = float(update_interval)
+    except ValueError:
+        print("Error: Invalid command format. Expected numeric cost value.")
+        sys.exit(1)
+
+    return node_id, port, config_file, routing_delay, update_interval
+
+
+def parse_config(config_file):
+    if not os.path.exists(config_file):
+        print(f"Error: Configuration file {config_file} not found.")
+        sys.exit(1)
+
+    with open(config_file, "r") as f:
+        lines = [l.rstrip() for l in f.readlines()]
+
+    if not lines:
+        print("Error: Invalid configuration file format. (First line must be an integer.)")
+        sys.exit(1)
+    try:
+        n = int(lines[0].strip())
+    except ValueError:
+        print("Error: Invalid configuration file format. (First line must be an integer.)")
+        sys.exit(1)
+
+    neighbours = {}
+    for i in range(1,n+1):
+        if i >= len(lines):
+            print("Error: Invalid configuration file format. (Each neighbour entry must have exactly three tokens; cost must be numeric.)")
+            sys.exit(1)
+        tokens = lines[i].split()
+        if len(tokens) > 3:
+            print("Error: Invalid configuration file format.")
+            sys.exit(1)
+        if len(tokens) !=3:
+            print("Error: Invalid configuration file format. (Each neighbour entry must have exactly three tokens; cost must be numeric.)")
+            sys.exit(1)
+
+        n_id, cost_s, port_s = tokens
+        try:
+            cost = float(cost_s)
+            port = int(port_s)
+        except ValueError:
+            print("Error: Invalid configuration file format. (Each neighbour entry must have exactly three tokens; cost must be numeric.)")
+            sys.exit(1)
+        neighbours[n_id] = {"cost": cost, "port": port}
+
+    return neighbours
+
+# Routing algo - Dijstkra - from Data2123
+
+def dijkstra(graph, source):
+    dist = {source: 0.0}
+    prev = {source: None}
+    pq = [(0.0, source)]
+
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist.get(u,float('inf')):
+            continue
+        for v, w in graph.get(u, {}).items():
+            nd = d+ w
+            if nd < dist.get(v,float('inf')):
+                dist[v] = nd
+                prev[v] = u
+                heapq.heappush(pq, (nd,v))
+    return dist, prev
+
+def reconstruct_path(prev, source, dest):
+    path = []
+    cur = dest
+    while cur is not None:
+        path.append(cur)
+        cur = prev.get(cur)
+    path.reverse()
+    if path and path[0] == source:
+        return ''.join(path)
+    return None
+
+def format_cost(cost):
+    if cost == float('inf'):
+        return 'inf'
+    s = f"{cost:.10f}".rstrip('0')
+    if s.endswith('.'):
+        s+='0'
+    return s
+
+def format_routing_table (node_id, dist, prev):
+    lines = [f"I am Node {node_id}"]
+    for dest in sorted(dist.keys()):
+        if dest == node_id:
+            continue
+        path = reconstruct_path(prev, node_id, dest)
+        if path:
+            lines.append(
+                f"Least cost path from {node_id} to {dest}: {path}, "
+                f"link cost: {format_cost(dist[dest])}"
+            )
+    return '\n'.join(lines)
+
+def is_valid_node_id(s):
+    return len(s) == 1 and s.isalpha() and s.isupper()
+
+
+# Router
+
+class RouterNode:
+    def __init__(self, node_id, port, config_file, routing_delay, update_interval):
+        self.node_id = node_id
+        self.port = port
+        self.config_file = config_file
+        self.routing_delay = routing_delay
+        self.update_interval = update_interval
+
+        self._initial_neighbours = parse_config(config_file)
+        self.neighbours = {k: dict(v) for k, v in self._initial_neighbours.items()}
+
+        self.lsdb = {}
+        self._rebuild_own_lsdb()
+
+        self.routing_event = threading.Event()
+        self.lock = threading.Lock()
+
+        self.is_down = False
+        self._last_sent = None
+        self._last_routing = None
+
+    def _print_routing_table_if_changed(self):
+        with self.lock:
+            dist, prev = self._compute_routing()
+        table = format_routing_table(self.node_id, dist, prev)
+        if table != self._last_routing:
+            self._last_routing = table
+            print(table, flush=True)
+
+    #ldsb
+    def _rebuild_own_lsdb(self):
+        self.lsdb[self.node_id] = {nid: info['cost'] for nid, info in self.neighbours.items()}
+
+    def _get_graph(self):
+        graph = {}
+        for u, adj in self.lsdb.items():
+            graph.setdefault(u, {})
+            for v, w in adj.items():
+                graph[u][v] = w
+                graph.setdefault(v, {})[u] = w
+        return graph
+
+    def _compute_routing(self):
+        return dijkstra(self._get_graph(), self.node_id)
+
+    #Sending stuff
+
+    def _build_update_packet(self):
+        entries = [f"{nid}:{info['cost']}:{info['port']}" for nid, info in sorted(self.neighbours.items())]
+        return f"UPDATE {self.node_id} {','.join(entries)}"
+
+    def _broadcast_update(self, force=False):
+        with self.lock:
+            current_snapshot = {k: dict(v) for k,v in self.neighbours.items()}
+            packet = self._build_update_packet()
+        if not force and current_snapshot == self._last_sent:
+            return
+
+        self._last_sent = current_snapshot
+        print(packet, flush=True)
+
+        for nid, info in list(current_snapshot.items()):
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(2)
+                s.connect(('localhost', info['port']))
+                s.sendall((packet + '\n').encode('utf-8'))
+                s.close()
+            except Exception:
+                pass
+
+    #Commands list
+    def process_command(self,line):
+        line = line.strip()
+        if not line:
+            return
+        tokens = line.split()
+        cmd = tokens[0].upper()
+
+        if cmd == 'UPDATE':
+            self._cmd_update(line)
+        elif cmd == 'CHANGE':
+            self._cmd_change(tokens)
+        elif cmd == 'FAIL':
+            self._cmd_fail(tokens)
+        elif cmd == 'RECOVER':
+            self._cmd_recover(tokens)
+        elif cmd == 'QUERY':
+            self._cmd_query(tokens)
+        elif cmd == 'RESET':
+            self._cmd_reset(tokens)
+        elif cmd == 'BATCH':
+            self._cmd_batch(tokens)
+        elif cmd == 'MERGE':
+            self._cmd_merge(tokens)
+        elif cmd == 'SPLIT':
+            self._cmd_split(tokens)
+        elif cmd == 'CYCLE':
+            self._cmd_cycle(tokens)
+        else:
+            print("Error: Invalid command format. Expected numeric cost value.")
+            sys.exit(1)
+
+    #Command func
+    def _cmd_update(self, data):
+        parts = data.strip().split()
+        if len(parts) < 3 or parts[0] != 'UPDATE':
+            print("Error: Invalid update packet format.")
+            sys.exit(1)
+        source = parts[1]
+
+        if source == self.node_id:
+            return
+        if source not in self.neighbours:
+            return
+        adjacency = {}
+        entries = parts[2].split(',')
+        for entry in entries:
+            ep = entry.split(':')
+            if len(ep) != 3:
+                print("Error: Invalid update packet format.")
+                sys.exit(1)
+            n_id, cost_s, port_s = ep
+            try:
+                cost = float(cost_s)
+                int(port_s)
+            except ValueError:
+                print("Error: Invalid update packet format.")
+                sys.exit(1)
+            adjacency[n_id] = cost
+        with self.lock:
+            if self.lsdb.get(source) != adjacency:
+                self.lsdb[source] = adjacency
+                self.routing_event.set()
+
+    def _cmd_change(self, tokens):
+        if len(tokens) ==1:
+            print("Error: Invalid command format. Expected numeric cost value.")
+            sys.exit(1)
+        if len(tokens) >3:
+            print("Error: Invalid command format. Expected exactly two tokens after CHANGE.")
+            sys.exit(1)
+        if len(tokens) != 3:
+            print("Error: Invalid command format. Expected numeric cost value.")
+            sys.exit(1)
+        neighbour_id = tokens[1]
+        try:
+            new_cost = float(tokens[2])
+        except ValueError:
+            print("Error: Invalid command format. Expected numeric cost value.")
+            sys.exit(1)
+
+        with self.lock:
+            if neighbour_id in self.neighbours:
+                self.neighbours[neighbour_id]['cost'] = new_cost
+                self._rebuild_own_lsdb()
+                self.routing_event.set()
+        self._broadcast_update(force=True)
+
+    def _cmd_fail(self, tokens):
+        if len(tokens) ==1:
+            print("Error: Invalid command format. Expected: FAIL <Node-ID>.")
+            sys.exit(1)
+        if len(tokens) !=2:
+            print("Error: Invalid command format. Expected a valid Node-ID.")
+            sys.exit(1)
+
+        target = tokens[1]
+        if not is_valid_node_id(target):
+            print("Error: Invalid command format. Expected a valid Node-ID.")
+            sys.exit(1)
+        if target == self.node_id:
+            self.is_down = True
+            print(f"Node {target} is now DOWN.", flush=True)
+        else:
+            with self.lock:
+                if target in self.lsdb:
+                    del self.lsdb[target]
+                    for adj in self.lsdb.values():
+                        adj.pop(target, None)
+                    self.routing_event.set()
+
+    def _cmd_recover(self, tokens):
+        if len(tokens) ==1:
+            print("Error: Invalid command format. Expected: RECOVER <Node-ID>.")
+            sys.exit(1)
+        if len(tokens) !=2:
+            print("Error: Invalid command format. Expected a valid Node-ID.")
+            sys.exit(1)
+
+        target = tokens[1]
+        if not is_valid_node_id(target):
+            print("Error: Invalid command format. Expected a valid Node-ID.")
+            sys.exit(1)
+        if target == self.node_id:
+            self.is_down = False
+            print(f"Node {target} is now UP.", flush=True)
+            self._broadcast_update(force=True)
+
+    def _cmd_query(self, tokens):
+        if len(tokens) >=2 and tokens[1].upper() == 'PATH':
+            if len(tokens) !=4:
+                print("Error: Invalid command format. Expected two valid identifiers for Source and Destination.")
+                sys.exit(1)
+
+            source = tokens[2]
+            dest = tokens[3]
+            if not is_valid_node_id(source) or not is_valid_node_id(dest):
+                print("Error: Invalid command format. Expected two valid identifiers for Source and Destination.")
+                sys.exit(1)
+
+            with self.lock:
+                graph = self._get_graph()
+            dist, prev = dijkstra(graph, source)
+            if dest not in dist:
+                print(f"No path from {source} to {dest}.", flush=True)
+                return
+            path = reconstruct_path(prev, source, dest)
+            print(f"Least cost path from {source} to {dest}: {path}, link cost: {format_cost(dist[dest])} ", flush=True)
+        else:
+            if len(tokens) !=2:
+                print("Error: Invalid command format. Expected a valid Destination.")
+                sys.exit(1)
+            dest = tokens[1]
+            if not is_valid_node_id(dest):
+                print("Error: Invalid command format. Expect a valid Destination.")
+                sys.exit(1)
+            with self.lock:
+                dist, prev = self._compute_routing()
+            if dest not in dist:
+                print(f"No path from {self.node_id} to {dest}.", flush=True)
+                return
+            path = reconstruct_path(prev, self.node_id, dest)
+            print(f"Least cost path from {self.node_id} to {dest}: {path}, link cost: {format_cost(dist[dest])} ", flush=True)
+
+    def _cmd_reset(self, tokens):
+        if len(tokens) !=1:
+            print("Error: Invalid command format. Expected exactly: RESET.")
+            sys.exit(1)
+
+        with self.lock:
+            self.neighbours = {k:dict(v) for k, v in self._initial_neighbours.items()}
+            self.lsdb = {}
+            self._rebuild_own_lsdb()
+            self.is_down = False
+
+        print(f"Node {self.node_id} has been reset.", flush=True)
+        self._broadcast_update(force=True)
+        self._last_routing = None
+        self._print_routing_table_if_changed()
+
+    def _cmd_batch(self, tokens):
+        if len(tokens) != 3 or tokens[1].upper() != 'UPDATE':
+            print("Error: Invalid command format. Expected: BATCH UPDATE <Filename>.")
+            sys.exit(1)
+        filename = tokens[2]
+        if not os.path.isfile(filename):
+            print(f"Error: Invalid command format. Expected: BATCH UPDATE <Filename>.")
+            sys.exit(1)
+
+        with open(filename, 'r') as f:
+            cmds = f.readlines()
+        for cmd_line in cmds:
+            cmd_line = cmd_line.strip()
+            if cmd_line:
+                self.process_command(cmd_line)
+        print("Batch update complete.", flush=True)
+        self._print_routing_table_if_changed()
+
+    def _cmd_merge(self, tokens):
+        if len(tokens) != 3:
+            print("Error: Invalid command format. Expected two valid identifiers for MERGE.")
+            sys.exit(1)
+        id1, id2 = tokens[1], tokens[2]
+        if not is_valid_node_id(id1) or not is_valid_node_id(id2):
+            print("Error: Invalid command format. Expected two valid identifiers for MERGE.")
+            sys.exit(1)
+
+        with self.lock:
+            if self.node_id != id2:
+                id2_adj = self.lsdb.pop(id2, {})
+                self.lsdb.setdefault(id1, {})
+                for v, w in id2_adj.items():
+                    if v == id1:
+                        continue
+                    self.lsdb[id1][v] = min(self.lsdb[id1].get(v, float('inf')), w)
+
+                for node, adj in self.lsdb.items():
+                    if id2 in adj:
+                        w = adj.pop(id2)
+                        if node != id1:
+                            adj[id1] = min(adj.get(id1, float('inf')), w)
+
+            if id2 in self.neighbours:
+                info = self.neighbours.pop(id2)
+                if self.node_id == id1:
+                    for v, w in id2_adj.items():
+                        if v == self.node_id:
+                            continue  # skip self
+                        if v in self.neighbours:
+                            if w < self.neighbours[v]['cost']:
+                                self.neighbours[v]['cost'] = w
+                        # Don't add nodes we have no direct socket to
+                elif id1 in self.neighbours:
+                    if info['cost'] < self.neighbours[id1]['cost']:
+                        self.neighbours[id1]['cost'] = info['cost']
+                else:
+                    self.neighbours[id1] = info
+                self._rebuild_own_lsdb()
+
+            self.routing_event.set()
+
+        self._last_routing = None
+        print("Graph merged successfully.", flush=True)
+        self._broadcast_update(force=True)
+        self._print_routing_table_if_changed()
+
+    def _cmd_split(self, tokens):
+        if len(tokens) !=1:
+            print("Error: Invalid command format. Expected exactly: SPLIT.")
+            sys.exit(1)
+
+        with self.lock:
+            all_nodes = sorted(self.lsdb.keys())
+            k = len(all_nodes) //2
+            v1 = set(all_nodes[:k])
+            v2 = set(all_nodes[k:])
+
+            my_partition = v1 if self.node_id in v1 else v2
+
+            for node in list(self.lsdb.keys()):
+                if node not in my_partition:
+                    del self.lsdb[node]
+                else:
+                    self.lsdb[node] = {v: w for v, w in self.lsdb[node].items() if v in my_partition}
+
+            self.neighbours = {k:v for k, v in self.neighbours.items() if k in my_partition}
+
+            self._rebuild_own_lsdb()
+            self.routing_event.set()
+        print("Graph partitioned successfully.", flush=True)
+        self._print_routing_table_if_changed()
+
+    def _cmd_cycle(self, tokens):
+        if len(tokens) !=2 or tokens[1].upper() != 'DETECT':
+            print("Error: Invalid command format. Expected exactly: CYCLE DETECT.")
+            sys.exit(1)
+
+        with self.lock:
+            graph = self._get_graph()
+        visited = set()
+
+        def dfs(node, parent):
+            visited.add(node)
+            for neighbour in graph.get(node, {}):
+                if neighbour not in visited:
+                    if dfs(neighbour, node):
+                        return True
+                elif neighbour != parent:
+                    return True
+            return False
+
+        cycle_found = any(dfs(n, None) for n in graph if n not in visited)
+        print("Cycle detected." if cycle_found else "No cycle found.", flush=True)
+
+    #Threads
+
+    def listening_thread(self):
+        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_sock.bind(('', self.port))
+        server_sock.listen(10)
+        server_sock.setblocking(False)
+
+        watch = [sys.stdin, server_sock]
+        client_buffers = {}
+
+        while True:
+            readable, _, _ = select.select(watch, [], [])
+            for s in readable:
+                if s is sys.stdin:
+                    line = sys.stdin.readline()
+                    if line == '':
+                        watch.remove(sys.stdin)
+                        continue
+                    self.process_command(line)
+                elif s is server_sock:
+                    conn, _ = server_sock.accept()
+                    conn.setblocking(False)
+                    watch.append(conn)
+                    client_buffers[conn] = ''
+
+                else:
+                    try:
+                        chunk = s.recv(4096).decode('utf-8')
+                        if chunk:
+                            client_buffers[s] += chunk
+                            while '\n' in client_buffers[s]:
+                                line, client_buffers[s] = client_buffers[s].split('\n', 1)
+                                line = line.strip()
+                                if line:
+                                    self._cmd_update(line)
+                        else:
+                            watch.remove(s)
+                            del client_buffers[s]
+                            s.close()
+                    except OSError:
+                        if s in watch:
+                            watch.remove(s)
+                        if s in client_buffers:
+                            del client_buffers[s]
+                        s.close()
+
+    def sending_thread(self):
+        while True:
+            time.sleep(self.update_interval)
+            if not self.is_down:
+                self._broadcast_update(force=False)
+
+    def routing_calc_thread(self):
+        time.sleep(self.routing_delay)
+        self._print_routing_table_if_changed()
+
+        while True:
+            self.routing_event.wait()
+            self.routing_event.clear()
+            self._print_routing_table_if_changed()
+
+    def run(self):
+        threading.Thread(target=self.sending_thread, daemon=True).start()
+        threading.Thread(target=self.routing_calc_thread, daemon=True).start()
+
+        t_listen = threading.Thread(target=self.listening_thread, daemon=True)
+        t_listen.start()
+        t_listen.join()
+
+def main():
+    node_id, port, config_file, routing_delay, update_interval = parse_args()
+    router_node = RouterNode(node_id, port, config_file, routing_delay, update_interval)
+    router_node.run()
+
+if __name__ == '__main__':
+    main()
